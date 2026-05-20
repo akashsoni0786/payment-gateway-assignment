@@ -1,0 +1,309 @@
+openapi: 3.0.0
+info:
+  title: Payment Gateway API
+  version: 1.0.0
+  description: |
+    Payment Processing System with Razorpay Integration.
+    
+    ## Payment Flow
+    1. **Initiate** → `POST /api/payments` with `Idempotency-Key` header
+    2. **Checkout** → Use returned `checkoutOptions` with Razorpay.js on frontend
+    3. **Confirm** → `POST /api/payments/:id/process` with Razorpay response
+    4. **Track** → `GET /api/payments/:id`
+    
+    ## Key Features
+    - Idempotency via `Idempotency-Key` header
+    - Automatic retry with exponential backoff
+    - Circuit breaker for gateway protection
+    - Webhook-based async confirmation
+
+servers:
+  - url: http://localhost:3000
+    description: Development server
+
+tags:
+  - name: Payments
+    description: Payment lifecycle management
+  - name: Webhooks
+    description: Async gateway callbacks
+  - name: Health
+    description: System health
+
+paths:
+  /api/payments:
+    post:
+      summary: Initiate payment
+      tags: [Payments]
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+          description: Unique UUID per payment attempt (prevents duplicates)
+          example: "550e8400-e29b-41d4-a716-446655440000"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitiatePaymentRequest'
+            example:
+              amount: 10000
+              currency: INR
+              customerId: cust_123
+              customerEmail: user@example.com
+              description: Order #1234
+      responses:
+        '201':
+          description: Payment initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InitiatePaymentResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+    get:
+      summary: List payments
+      tags: [Payments]
+      parameters:
+        - in: query
+          name: customerId
+          schema:
+            type: string
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [pending, processing, success, failed, refunded]
+        - in: query
+          name: page
+          schema:
+            type: integer
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Paginated payment list
+
+  /api/payments/{id}:
+    get:
+      summary: Get payment status
+      tags: [Payments]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentDetailResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/payments/{id}/process:
+    post:
+      summary: Confirm payment after checkout
+      tags: [Payments]
+      description: Call this after the user completes Razorpay checkout
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [razorpayPaymentId, razorpaySignature]
+              properties:
+                razorpayPaymentId:
+                  type: string
+                  example: pay_AbCdEfGhIjKlMn
+                razorpaySignature:
+                  type: string
+      responses:
+        '200':
+          description: Payment processed
+        '409':
+          description: Concurrent processing conflict
+
+  /api/payments/{id}/retry:
+    post:
+      summary: Schedule payment retry
+      tags: [Payments]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '202':
+          description: Retry scheduled
+        '400':
+          description: Payment cannot be retried
+
+  /api/webhooks/razorpay:
+    post:
+      summary: Razorpay webhook
+      tags: [Webhooks]
+      description: |
+        Razorpay sends payment events here asynchronously.
+        Configure this URL in your Razorpay Dashboard > Webhooks.
+        Handles: payment.captured, payment.failed, order.paid
+      parameters:
+        - in: header
+          name: x-razorpay-signature
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Webhook processed
+        '401':
+          description: Invalid signature
+
+  /health:
+    get:
+      summary: Health check
+      tags: [Health]
+      responses:
+        '200':
+          description: System healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+components:
+  schemas:
+    InitiatePaymentRequest:
+      type: object
+      required: [amount, customerId]
+      properties:
+        amount:
+          type: integer
+          minimum: 100
+          description: Amount in paise (₹1 = 100 paise)
+        currency:
+          type: string
+          default: INR
+        customerId:
+          type: string
+        customerEmail:
+          type: string
+          format: email
+        description:
+          type: string
+
+    InitiatePaymentResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        cached:
+          type: boolean
+          description: true if idempotency key was reused
+        data:
+          type: object
+          properties:
+            paymentId:
+              type: string
+            status:
+              type: string
+              enum: [pending, processing, success, failed]
+            razorpayOrderId:
+              type: string
+            checkoutOptions:
+              type: object
+              description: Pass directly to Razorpay checkout on frontend
+
+    PaymentDetailResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            paymentId:
+              type: string
+            status:
+              type: string
+            amount:
+              type: integer
+            retryCount:
+              type: integer
+            statusHistory:
+              type: array
+              items:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  timestamp:
+                    type: string
+                  reason:
+                    type: string
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded]
+        services:
+          type: object
+          properties:
+            database:
+              type: object
+            circuitBreaker:
+              type: object
+            retryQueue:
+              type: object
+
+  responses:
+    ValidationError:
+      description: Validation failed
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              success:
+                type: boolean
+                example: false
+              errors:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    field:
+                      type: string
+                    message:
+                      type: string
+    NotFound:
+      description: Resource not found
+    RateLimitError:
+      description: Too many requests
